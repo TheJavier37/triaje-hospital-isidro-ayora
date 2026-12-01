@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { useTriageSystem } from './hooks/useTriageSystem';
 import { getInitialPatients } from './mock/initialPatients';
 import { QueueView } from './components/dashboard/QueueView';
@@ -7,6 +7,25 @@ import { AlertBanner } from './components/common/AlertBanner';
 import { PatientRegistrationModal } from './components/forms/PatientRegistrationModal';
 import { VitalSignsUpdateModal } from './components/forms/VitalSignsUpdateModal';
 import type { Patient } from './types/triage';
+import type { PatientComparator } from './algorithms/sorting';
+import { useTelemetry } from './hooks/useTelemetry';
+import { TelemetryControlBar } from './components/dashboard/TelemetryControlBar';
+
+/**
+ * Comparador clínico alineado con el Max-Heap:
+ * 1. Mayor priorityScore primero (permite que crisis en telemetría escalen al tope).
+ * 2. Desempate estricto por nivel ESI (1 -> 5).
+ * 3. Desempate FIFO por hora de llegada.
+ */
+const compareByClinicalPriority: PatientComparator = (a, b) => {
+  if (a.priorityScore !== b.priorityScore) {
+    return b.priorityScore - a.priorityScore;
+  }
+  if (a.esiLevel !== b.esiLevel) {
+    return a.esiLevel - b.esiLevel;
+  }
+  return new Date(a.arrivalTime).getTime() - new Date(b.arrivalTime).getTime();
+};
 
 /**
  * Componente raíz de la capa de presentación del Sistema de Triaje Automatizado
@@ -26,10 +45,22 @@ export default function App() {
     updatePatientVitals,
     attendNextPatient,
     clearAlerts,
+    getSortedWaitingQueue,
   } = useTriageSystem();
 
   const [isRegisterModalOpen, setIsRegisterModalOpen] = useState(false);
   const [editingPatient, setEditingPatient] = useState<Patient | null>(null);
+
+  // Vista ordenada con MergeSort estable sin mutar el MaxHeap
+  const sortedWaitingQueue = useMemo(() => {
+    return getSortedWaitingQueue('merge', compareByClinicalPriority);
+  }, [waitingQueue, getSortedWaitingQueue]);
+
+  // Motor de telemetría en segundo plano (Web Worker)
+  const telemetry = useTelemetry({
+    patients: waitingQueue,
+    onVitalsUpdate: updatePatientVitals,
+  });
 
   // Carga inicial de pacientes de demostración al montar la interfaz
   useEffect(() => {
@@ -48,7 +79,7 @@ export default function App() {
             <div className="flex items-center gap-2">
               <span className="w-2 h-2 rounded-full bg-cyan-400 animate-pulse shrink-0" aria-hidden="true" />
               <span className="text-[11px] font-mono font-bold text-cyan-300 tracking-widest uppercase">
-                Grupo 8 • Sistema de Control Clínico
+                Grupo 02 • Sistema de Control Clínico
               </span>
             </div>
             <h1 className="text-xl md:text-2xl font-extrabold tracking-tight text-slate-50 mt-0.5">
@@ -129,9 +160,21 @@ export default function App() {
         {/* Banner de Alertas Críticas */}
         <AlertBanner alerts={alerts} onClear={clearAlerts} />
 
-        {/* Tablero de Prioridad Max-Heap */}
+        {/* Barra de Control de Telemetría en Tiempo Real */}
+        <TelemetryControlBar
+          isRunning={telemetry.isRunning}
+          intervalMs={telemetry.intervalMs}
+          ticksCount={telemetry.ticksCount}
+          lastEvent={telemetry.lastEvent}
+          activeMonitors={waitingQueue.length}
+          onToggle={telemetry.toggleTelemetry}
+          onChangeInterval={telemetry.changeInterval}
+          onTriggerCrisis={() => telemetry.triggerCrisisDemo()}
+        />
+
+        {/* Tablero de Prioridad Max-Heap (Vista ordenada con MergeSort) */}
         <QueueView
-          queue={waitingQueue}
+          queue={sortedWaitingQueue}
           onAttendNext={attendNextPatient}
           onUpdateVitals={(patient) => setEditingPatient(patient)}
         />
