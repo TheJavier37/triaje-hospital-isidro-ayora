@@ -78,9 +78,6 @@ export const HistoryTable: React.FC<HistoryTableProps> = ({ history }) => {
           <p className="text-slate-200 font-bold text-sm">
             Aún no se ha atendido a ningún paciente
           </p>
-          <p className="text-xs text-slate-300 font-mono max-w-md mx-auto">
-            Los pacientes extraídos del nodo raíz (ROOT) del Max-Heap se registrarán secuencialmente aquí.
-          </p>
         </div>
       ) : (
         <div className="overflow-x-auto rounded-xl border border-slate-800 bg-slate-950/60">
