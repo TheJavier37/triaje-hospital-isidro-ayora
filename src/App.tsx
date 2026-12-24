@@ -1,15 +1,21 @@
-import { useState, useEffect, useMemo } from 'react';
+// src/App.tsx
+
+import { useState, useEffect, useRef, useMemo } from 'react';
 import { useTriageSystem } from './hooks/useTriageSystem';
+import { useTelemetry } from './hooks/useTelemetry';
 import { getInitialPatients } from './mock/initialPatients';
-import { QueueView } from './components/dashboard/QueueView';
-import { HistoryTable } from './components/dashboard/HistoryTable';
-import { AlertBanner } from './components/common/AlertBanner';
+import { TelemetryControlBar } from './components/dashboard/TelemetryControlBar';
 import { PatientRegistrationModal } from './components/forms/PatientRegistrationModal';
 import { VitalSignsUpdateModal } from './components/forms/VitalSignsUpdateModal';
+import { RoleProvider, useRole } from './context/RoleContext';
+import { RoleSelectorView } from './components/auth/RoleSelectorView';
+import { TopNavBar } from './components/layout/TopNavBar';
+import { NurseDashboard } from './views/NurseDashboard';
+import { DoctorDashboard } from './views/DoctorDashboard';
+import type { DerivedPatientRecord } from './views/DoctorDashboard';
+import { AdminDashboard } from './views/AdminDashboard';
 import type { Patient } from './types/triage';
 import type { PatientComparator } from './algorithms/sorting';
-import { useTelemetry } from './hooks/useTelemetry';
-import { TelemetryControlBar } from './components/dashboard/TelemetryControlBar';
 
 /**
  * Comparador clínico alineado con el Max-Heap:
@@ -28,14 +34,12 @@ const compareByClinicalPriority: PatientComparator = (a, b) => {
 };
 
 /**
- * Componente raíz de la capa de presentación del Sistema de Triaje Automatizado
+ * Orquestador principal del estado clínico y de roles del Sistema de Triaje
  * del Hospital Isidro Ayora.
- *
- * Orquesta el estado global provisto por `useTriageSystem`, distribuye la cola de prioridad
- * (Max-Heap), el historial de atención (Lista Enlazada) y las alertas dinámicas hacia
- * los componentes de vista, y controla el ciclo de vida de los modales clínicos.
  */
-export default function App() {
+function TriageAppContent() {
+  const { currentUser } = useRole();
+
   const {
     waitingQueue,
     attendedHistory,
@@ -51,7 +55,13 @@ export default function App() {
   const [isRegisterModalOpen, setIsRegisterModalOpen] = useState(false);
   const [editingPatient, setEditingPatient] = useState<Patient | null>(null);
 
-  // Vista ordenada con MergeSort estable sin mutar el MaxHeap
+  // Estado compartido entre Enfermería (deriva) y Médico (recibe en box)
+  const [derivedPatients, setDerivedPatients] = useState<DerivedPatientRecord[]>([]);
+  const [activeDoctorPatient, setActiveDoctorPatient] = useState<Patient | null>(null);
+
+  const hasLoadedInitialRef = useRef(false);
+
+  // Vista ordenada con MergeSort estable sin mutar el Max-Heap
   const sortedWaitingQueue = useMemo(() => {
     return getSortedWaitingQueue('merge', compareByClinicalPriority);
   }, [waitingQueue, getSortedWaitingQueue]);
@@ -62,128 +72,99 @@ export default function App() {
     onVitalsUpdate: updatePatientVitals,
   });
 
-  // Carga inicial de pacientes de demostración al montar la interfaz
+  // Carga inicial de pacientes de demostración una sola vez
   useEffect(() => {
+    if (hasLoadedInitialRef.current) return;
+    hasLoadedInitialRef.current = true;
+
     const initialPatients = getInitialPatients();
     initialPatients.forEach((p) => {
       registerPatient(p.fullName, p.age, p.esiLevel, p.vitalSigns, p.id);
     });
-  }, []);
+  }, [registerPatient]);
+
+  // Enfermería extrae la raíz del Max-Heap y la deriva a la bandeja del Médico
+  const handleDeriveNextPatient = () => {
+    if (waitingQueue.length === 0) return;
+    const nextPatient = waitingQueue[0];
+    attendNextPatient();
+    setDerivedPatients((prev) => [
+      { patient: nextPatient, derivedAt: new Date() },
+      ...prev,
+    ]);
+  };
+
+  // Médico toma un paciente derivado y lo ingresa al Box de Atención Clínica
+  const handleSelectForConsultation = (patient: Patient) => {
+    setActiveDoctorPatient(patient);
+    setDerivedPatients((prev) => prev.filter((item) => item.patient.id !== patient.id));
+  };
+
+  // Pantalla de acceso si aún no se ha seleccionado un rol
+  if (!currentUser) {
+    return <RoleSelectorView />;
+  }
+
+  // Barra de telemetría reutilizable entre Enfermería y Administración
+  const telemetryBar = (
+    <TelemetryControlBar
+      isRunning={telemetry.isRunning}
+      intervalMs={telemetry.intervalMs}
+      ticksCount={telemetry.ticksCount}
+      lastEvent={telemetry.lastEvent}
+      activeMonitors={waitingQueue.length}
+      onToggle={telemetry.toggleTelemetry}
+      onChangeInterval={telemetry.changeInterval}
+      onTriggerCrisis={() => telemetry.triggerCrisisDemo()}
+    />
+  );
 
   return (
     <div className="min-h-screen bg-slate-950 font-sans text-slate-100 antialiased selection:bg-cyan-500 selection:text-slate-950">
-      {/* Header Institucional de Telemetría */}
-      <header className="bg-slate-900/95 border-b border-slate-800 sticky top-0 z-40 backdrop-blur-md">
-        <div className="max-w-7xl mx-auto py-3.5 px-4 sm:px-6 flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
-          <div>
-            <div className="flex items-center gap-2">
-              <span className="w-2 h-2 rounded-full bg-cyan-400 animate-pulse shrink-0" aria-hidden="true" />
-              <span className="text-[11px] font-mono font-bold text-cyan-300 tracking-widest uppercase">
-                Grupo 02 • Sistema de Control Clínico
-              </span>
-            </div>
-            <h1 className="text-xl md:text-2xl font-extrabold tracking-tight text-slate-50 mt-0.5">
-              Hospital Isidro Ayora{' '}
-              <span className="text-cyan-300 font-semibold text-base md:text-lg">| Triaje Max-Heap</span>
-            </h1>
-          </div>
+      {/* Barra superior con indicador de cola, telemetría y cambio rápido de rol */}
+      <TopNavBar
+        waitingCount={waitingQueue.length}
+        isTelemetryActive={telemetry.isRunning}
+      />
 
-          <button
-            type="button"
-            onClick={() => setIsRegisterModalOpen(true)}
-            aria-label="Abrir formulario para registrar nuevo paciente"
-            className="w-full md:w-auto justify-center bg-cyan-500 hover:bg-cyan-400 active:scale-95 text-slate-950 font-mono font-bold text-xs uppercase tracking-wider px-4 py-2.5 rounded-lg transition-all duration-200 shadow-lg shadow-cyan-500/20 focus:outline-none focus:ring-2 focus:ring-cyan-300 flex items-center gap-2 cursor-pointer"
-          >
-            <span className="text-base leading-none" aria-hidden="true">+</span>
-            <span>Registrar Paciente</span>
-          </button>
-        </div>
-      </header>
+      {/* Vista según el rol activo */}
+      <main className="pb-12">
+        {currentUser.role === 'enfermeria' && (
+          <NurseDashboard
+            sortedWaitingQueue={sortedWaitingQueue}
+            attendedCount={attendedHistory.length}
+            alerts={alerts}
+            averageWaitTimeMinutes={averageWaitTimeMinutes}
+            onAttendNext={handleDeriveNextPatient}
+            onOpenRegisterModal={() => setIsRegisterModalOpen(true)}
+            onEditVitals={(patient) => setEditingPatient(patient)}
+            onClearAlerts={clearAlerts}
+            telemetrySlot={telemetryBar}
+          />
+        )}
 
-      {/* Contenido Principal */}
-      <main className="max-w-7xl mx-auto p-4 md:p-6 space-y-6">
-        {/* Banner de Métricas del Sistema (Jerarquía 60-30-10) */}
-        <section
-          aria-label="Indicadores clave del sistema de triaje"
-          className="grid grid-cols-1 md:grid-cols-3 gap-4"
-        >
-          {/* Métrico 1: En Espera */}
-          <div className="bg-slate-900 p-4 rounded-xl border border-slate-800 shadow-md flex justify-between items-center gap-3">
-            <div>
-              <span className="text-xs font-mono font-bold text-slate-300 uppercase tracking-wider block">
-                En Espera (Max-Heap)
-              </span>
-              <div className="text-3xl font-mono font-black text-slate-50 mt-1 tabular-nums">
-                {waitingQueue.length}
-              </div>
-            </div>
-            <div className="px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800 flex items-center justify-center font-mono text-xs font-bold text-cyan-300 shrink-0 whitespace-nowrap">
-              O(log n)
-            </div>
-          </div>
+        {currentUser.role === 'medico' && (
+          <DoctorDashboard
+            derivedPatients={derivedPatients}
+            activePatient={activeDoctorPatient}
+            alerts={alerts}
+            onSelectForConsultation={handleSelectForConsultation}
+            onFinishConsultation={() => setActiveDoctorPatient(null)}
+            onClearAlerts={clearAlerts}
+          />
+        )}
 
-          {/* Métrico 2: Tiempo Promedio */}
-          <div className="bg-slate-900 p-4 rounded-xl border border-slate-800 shadow-md flex justify-between items-center gap-3">
-            <div>
-              <span className="text-xs font-mono font-bold text-slate-300 uppercase tracking-wider block">
-                Tiempo Promedio de Espera
-              </span>
-              <div className="text-3xl font-mono font-black text-amber-300 mt-1 tabular-nums">
-                {averageWaitTimeMinutes}{' '}
-                <span className="text-xs font-sans font-normal text-slate-300">min</span>
-              </div>
-            </div>
-            <div
-              aria-hidden="true"
-              className="w-10 h-10 rounded-lg bg-slate-950 border border-slate-800 flex items-center justify-center text-amber-300 font-mono text-sm shrink-0"
-            >
-              ⏱
-            </div>
-          </div>
-
-          {/* Métrico 3: Atendidos */}
-          <div className="bg-slate-900 p-4 rounded-xl border border-slate-800 shadow-md flex justify-between items-center gap-3">
-            <div>
-              <span className="text-xs font-mono font-bold text-slate-300 uppercase tracking-wider block">
-                Atendidos (Lista Enlazada)
-              </span>
-              <div className="text-3xl font-mono font-black text-emerald-300 mt-1 tabular-nums">
-                {attendedHistory.length}
-              </div>
-            </div>
-            <div className="w-10 h-10 rounded-lg bg-slate-950 border border-slate-800 flex items-center justify-center font-mono text-xs font-bold text-emerald-300 shrink-0">
-              O(1)
-            </div>
-          </div>
-        </section>
-
-        {/* Banner de Alertas Críticas */}
-        <AlertBanner alerts={alerts} onClear={clearAlerts} />
-
-        {/* Barra de Control de Telemetría en Tiempo Real */}
-        <TelemetryControlBar
-          isRunning={telemetry.isRunning}
-          intervalMs={telemetry.intervalMs}
-          ticksCount={telemetry.ticksCount}
-          lastEvent={telemetry.lastEvent}
-          activeMonitors={waitingQueue.length}
-          onToggle={telemetry.toggleTelemetry}
-          onChangeInterval={telemetry.changeInterval}
-          onTriggerCrisis={() => telemetry.triggerCrisisDemo()}
-        />
-
-        {/* Tablero de Prioridad Max-Heap (Vista ordenada con MergeSort) */}
-        <QueueView
-          queue={sortedWaitingQueue}
-          onAttendNext={attendNextPatient}
-          onUpdateVitals={(patient) => setEditingPatient(patient)}
-        />
-
-        {/* Histórico de Atendidos (Lista Enlazada Ordenada) */}
-        <HistoryTable history={attendedHistory} />
+        {currentUser.role === 'admin' && (
+          <AdminDashboard
+            waitingQueue={sortedWaitingQueue}
+            history={attendedHistory}
+            averageWaitTimeMinutes={averageWaitTimeMinutes}
+            telemetrySlot={telemetryBar}
+          />
+        )}
       </main>
 
-      {/* Ventanas Emergentes (Modales) */}
+      {/* Modales clínicos compartidos */}
       <PatientRegistrationModal
         isOpen={isRegisterModalOpen}
         onClose={() => setIsRegisterModalOpen(false)}
@@ -192,10 +173,18 @@ export default function App() {
 
       <VitalSignsUpdateModal
         patient={editingPatient}
-        isOpen={!!editingPatient}
+        isOpen={editingPatient !== null}
         onClose={() => setEditingPatient(null)}
         onUpdate={updatePatientVitals}
       />
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <RoleProvider>
+      <TriageAppContent />
+    </RoleProvider>
   );
 }
